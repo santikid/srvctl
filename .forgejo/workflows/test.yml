@@ -1,0 +1,62 @@
+name: Rust
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      NIX_CONFIG: |
+        experimental-features = nix-command flakes
+        sandbox = false
+    container:
+      # Resolved linux/amd64 digest, 2026-12-12. No floating Actions dependencies.
+      image: nixos/nix@sha256:9b6a776642088021e9251e7cdb47988747008178ca2f7398cb3e1b365bde3372
+    steps:
+      - name: Fetch the exact event commit
+        env:
+          SERVER: ${{ forgejo.server_url }}
+          REPO: ${{ forgejo.repository }}
+          CHECKOUT_TOKEN: ${{ forgejo.token }}
+          EVENT_HEAD: ${{ forgejo.event.pull_request.head.sha || forgejo.sha }}
+          EVENT_PR: ${{ forgejo.event.pull_request.number }}
+        run: |
+          set -eu
+          case "$EVENT_HEAD" in *[!0-9a-f]*|'') exit 1 ;; esac
+          test "${#EVENT_HEAD}" -eq 40
+          git init .
+          git remote add origin "$SERVER/$REPO.git"
+          task_askpass=$(mktemp)
+          trap 'rm -f "$task_askpass"' EXIT
+          cat > "$task_askpass" <<'ASKPASS'
+          #!/bin/sh
+          case "$1" in
+            *sername*) printf '%s\n' x-access-token ;;
+            *assword*) printf '%s\n' "$CHECKOUT_TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          ASKPASS
+          chmod 700 "$task_askpass"
+          export GIT_ASKPASS="$task_askpass" GIT_TERMINAL_PROMPT=0
+          git fetch --no-tags origin refs/heads/main
+          if test -n "$EVENT_PR"; then
+            case "$EVENT_PR" in *[!0-9]*) exit 1 ;; esac
+            git fetch --no-tags origin "refs/pull/$EVENT_PR/head"
+            test "$(git rev-parse FETCH_HEAD)" = "$EVENT_HEAD"
+          else
+            git fetch --no-tags origin "$EVENT_HEAD"
+          fi
+          git checkout --detach "$EVENT_HEAD"
+      - name: Check formatting, lint and scan
+        run: |
+          nix develop --no-write-lock-file --command cargo fmt --check
+          nix develop --no-write-lock-file --command cargo clippy --locked --all-targets -- -D warnings
+          nix develop --no-write-lock-file --command gitleaks git --no-banner --redact=100 .
+      - name: Build and test the package
+        run: nix build --no-write-lock-file --no-link --print-build-logs
+      - name: Evaluate the NixOS module and build its check
+        run: |
+          nix flake check --no-write-lock-file --no-build --all-systems
+          nix build --no-write-lock-file --no-link --print-build-logs .#checks.x86_64-linux.module
